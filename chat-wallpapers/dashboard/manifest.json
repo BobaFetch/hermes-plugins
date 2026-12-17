@@ -1,0 +1,9 @@
+{
+  "name": "chat-wallpapers",
+  "label": "Chat Wallpapers",
+  "description": "Per-profile desktop chat background wallpapers.",
+  "icon": "Image",
+  "version": "0.1.0",
+  "tab": { "hidden": true },
+  "api": "plugin_api.py"
+}
