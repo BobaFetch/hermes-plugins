@@ -19,7 +19,7 @@ router = APIRouter()
 class WallpaperPayload(BaseModel):
     target: str
     data_url: Optional[str] = None
-    image_path: Optional[str] = None
+    image: Optional[str] = None
     filename: Optional[str] = None
     position: Optional[str] = None
     fit: Optional[str] = None
@@ -45,6 +45,14 @@ def get_image(profile: str) -> dict[str, Any]:
         return {"ok": False, "error": str(exc)}
 
 
+@router.get("/images")
+def get_images() -> dict[str, Any]:
+    try:
+        return _STORE.list_images()
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+
+
 @router.post("/wallpaper")
 def save_wallpaper(body: WallpaperPayload) -> dict[str, Any]:
     try:
@@ -60,10 +68,10 @@ def save_wallpaper(body: WallpaperPayload) -> dict[str, Any]:
                 scrim_right=body.scrim_right,
                 enabled=body.enabled,
             )
-        if body.image_path:
-            return _STORE.set_wallpaper_from_path(
+        if body.image:
+            return _STORE.set_wallpaper_from_library(
                 body.target,
-                body.image_path,
+                body.image,
                 position=body.position,
                 fit=body.fit,
                 scrim_left=body.scrim_left,

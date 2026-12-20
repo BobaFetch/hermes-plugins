@@ -1,6 +1,6 @@
 name: chat-wallpapers
-version: "0.1.0"
-description: "Per-profile chat background wallpapers with a Settings UI, folder picker, and agent tools."
+version: "0.2.0"
+description: "Per-profile wallpaper assignments with a Settings UI, approved-image library, folder picker, and agent tools."
 author: "Andrew Riggs & Nazuna"
 license: MIT
 requires_hermes: ">=0.22.1"

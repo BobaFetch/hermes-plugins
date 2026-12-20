@@ -149,21 +149,25 @@ def _normalize_fit(value: Any, default: str = "cover") -> str:
 def _read_config_unlocked() -> dict[str, Any]:
     path = get_config_path()
     if not path.is_file():
-        return {"version": 1, "updated_at": 0.0, "entries": {}}
+        return {"version": 1, "updated_at": 0.0, "entries": {}, "images": {}}
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
         if not isinstance(data, dict):
-            return {"version": 1, "updated_at": 0.0, "entries": {}}
+            return {"version": 1, "updated_at": 0.0, "entries": {}, "images": {}}
         entries = data.get("entries")
         if not isinstance(entries, dict):
             entries = {}
+        images = data.get("images")
+        if not isinstance(images, dict):
+            images = {}
         return {
             "version": int(data.get("version") or 1),
             "updated_at": float(data.get("updated_at") or 0.0),
             "entries": entries,
+            "images": images,
         }
     except Exception:
-        return {"version": 1, "updated_at": 0.0, "entries": {}}
+        return {"version": 1, "updated_at": 0.0, "entries": {}, "images": {}}
 
 
 def _write_config_unlocked(data: dict[str, Any]) -> None:
@@ -186,7 +190,7 @@ def _write_config_unlocked(data: dict[str, Any]) -> None:
                 pass
 
 
-def _prune_unused_images_unlocked(entries: dict[str, Any]) -> None:
+def _prune_unused_images_unlocked(entries: dict[str, Any], images: Optional[dict[str, Any]] = None) -> None:
     images_dir = get_images_dir()
     if not images_dir.is_dir():
         return
@@ -195,43 +199,15 @@ def _prune_unused_images_unlocked(entries: dict[str, Any]) -> None:
         for entry in entries.values()
         if isinstance(entry, dict) and entry.get("filename")
     }
+    for record in (images or {}).values():
+        if isinstance(record, dict) and record.get("filename"):
+            referenced.add(str(record["filename"]))
     for item in images_dir.iterdir():
         if item.is_file() and item.name not in referenced:
             try:
                 item.unlink()
             except OSError:
                 pass
-
-
-def _save_image_bytes_unlocked(profile: str, raw: bytes, mime: str) -> tuple[str, str, int]:
-    if not raw:
-        raise ValueError("image file is empty")
-    if len(raw) > MAX_IMAGE_BYTES:
-        raise ValueError(f"image exceeds {MAX_IMAGE_BYTES // (1024 * 1024)} MiB limit")
-    ext = ALLOWED_MIME_TO_EXT.get(mime)
-    if not ext:
-        raise ValueError(f"unsupported image MIME type: {mime}")
-    digest = hashlib.sha256(raw).hexdigest()[:16]
-    safe_profile = "global-default" if profile == "*" else profile
-    filename = f"{safe_profile}-{digest[:8]}{ext}"
-    images_dir = get_images_dir()
-    images_dir.mkdir(parents=True, exist_ok=True)
-    target = images_dir / filename
-    if not target.exists():
-        fd, tmp_path = tempfile.mkstemp(prefix=".img-", suffix=ext, dir=str(images_dir))
-        try:
-            with os.fdopen(fd, "wb") as f:
-                f.write(raw)
-                f.flush()
-                os.fsync(f.fileno())
-            os.replace(tmp_path, target)
-        finally:
-            if os.path.exists(tmp_path):
-                try:
-                    os.unlink(tmp_path)
-                except OSError:
-                    pass
-    return filename, digest, len(raw)
 
 
 def _public_entry(profile: str, entry: dict[str, Any]) -> dict[str, Any]:
@@ -243,6 +219,8 @@ def _public_entry(profile: str, entry: dict[str, Any]) -> dict[str, Any]:
         "mime": entry.get("mime") or "",
         "hash": entry.get("hash") or "",
         "size_bytes": int(entry.get("size_bytes") or 0),
+        "image_id": entry.get("image_id") or "",
+        "source": entry.get("source") or "",
         "position": entry.get("position") or DEFAULT_STYLE["position"],
         "fit": entry.get("fit") or DEFAULT_STYLE["fit"],
         "scrim_left": int(entry.get("scrim_left") if entry.get("scrim_left") is not None else DEFAULT_STYLE["scrim_left"]),
@@ -260,10 +238,17 @@ def list_state() -> dict[str, Any]:
             for k, v in cfg["entries"].items()
             if isinstance(v, dict)
         }
+        images = [
+            _public_image(v)
+            for v in cfg["images"].values()
+            if isinstance(v, dict)
+        ]
+        images.sort(key=lambda r: r["added_at"], reverse=True)
         return {
             "ok": True,
             "profiles": discover_local_profiles(),
             "entries": entries,
+            "images": images,
             "version": cfg["version"],
             "updated_at": cfg["updated_at"],
             "store_dir": str(get_store_dir()),
@@ -308,10 +293,132 @@ def get_image_data_url(profile: str) -> dict[str, Any]:
         }
 
 
+def _public_image(record: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "id": record.get("id") or "",
+        "label": record.get("label") or record.get("filename") or "",
+        "filename": record.get("filename"),
+        "mime": record.get("mime") or "",
+        "hash": record.get("hash") or "",
+        "size_bytes": int(record.get("size_bytes") or 0),
+        "source": record.get("source") or "",
+        "added_at": float(record.get("added_at") or 0.0),
+    }
+
+
+def _import_bytes_unlocked(raw: bytes, mime: str, label: str, source: str) -> dict[str, Any]:
+    """Register image bytes in the approved library (deduped by content hash).
+
+    Only user-invoked surfaces (interactive CLI, Settings picker) call this;
+    agent tools and the REST API may only reference already-approved images.
+    """
+    if not raw:
+        raise ValueError("image file is empty")
+    if len(raw) > MAX_IMAGE_BYTES:
+        raise ValueError(f"image exceeds {MAX_IMAGE_BYTES // (1024 * 1024)} MiB limit")
+    ext = ALLOWED_MIME_TO_EXT.get(mime)
+    if not ext:
+        raise ValueError(f"unsupported image MIME type: {mime}")
+    digest = hashlib.sha256(raw).hexdigest()
+    image_id = f"img_{digest[:12]}"
+    cfg = _read_config_unlocked()
+    existing = cfg["images"].get(image_id)
+    if isinstance(existing, dict):
+        return dict(existing)
+    filename = f"lib-{digest[:16]}{ext}"
+    images_dir = get_images_dir()
+    images_dir.mkdir(parents=True, exist_ok=True)
+    target = images_dir / filename
+    if not target.exists():
+        fd, tmp_path = tempfile.mkstemp(prefix=".img-", suffix=ext, dir=str(images_dir))
+        try:
+            with os.fdopen(fd, "wb") as f:
+                f.write(raw)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp_path, target)
+        finally:
+            if os.path.exists(tmp_path):
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+    now = time.time()
+    record = {
+        "id": image_id,
+        "label": label or filename,
+        "filename": filename,
+        "mime": mime,
+        "hash": digest[:16],
+        "size_bytes": len(raw),
+        "source": source,
+        "added_at": now,
+    }
+    cfg["images"][image_id] = record
+    cfg["version"] = int(cfg.get("version") or 1) + 1
+    cfg["updated_at"] = now
+    _write_config_unlocked(cfg)
+    return dict(record)
+
+
+def list_images() -> dict[str, Any]:
+    with _LOCK:
+        cfg = _read_config_unlocked()
+        images = [
+            _public_image(v)
+            for v in cfg["images"].values()
+            if isinstance(v, dict)
+        ]
+        images.sort(key=lambda r: r["added_at"], reverse=True)
+        return {"ok": True, "images": images, "count": len(images)}
+
+
+def import_image_from_path(
+    image_path: str,
+    *,
+    label: Optional[str] = None,
+    source: str = "user-cli",
+) -> dict[str, Any]:
+    """User-invoked import (interactive CLI): register a filesystem image in the approved library."""
+    src = Path(os.path.expanduser(str(image_path).strip())).resolve()
+    if not src.is_file():
+        raise FileNotFoundError(f"Image file not found: {src}")
+    mime = ALLOWED_EXT_TO_MIME.get(src.suffix.lower())
+    if not mime:
+        guessed, _ = mimetypes.guess_type(src.name)
+        if guessed in ALLOWED_MIME_TO_EXT:
+            mime = guessed
+    if not mime:
+        allowed = ", ".join(sorted(ALLOWED_EXT_TO_MIME))
+        raise ValueError(f"Unsupported image extension {src.suffix!r}; allowed: {allowed}")
+    raw = src.read_bytes()
+    if len(raw) > MAX_IMAGE_BYTES:
+        raise ValueError(f"Image exceeds {MAX_IMAGE_BYTES // (1024 * 1024)} MiB limit ({len(raw)} bytes)")
+    with _LOCK:
+        record = _import_bytes_unlocked(raw, mime, label or src.name, source)
+        return {"ok": True, "image": _public_image(record)}
+
+
+def find_library_image(image_ref: str) -> Optional[dict[str, Any]]:
+    """Resolve an approved library image by id (or exact label match)."""
+    ref = str(image_ref or "").strip()
+    if not ref:
+        return None
+    cfg = _read_config_unlocked()
+    record = cfg["images"].get(ref)
+    if isinstance(record, dict):
+        return dict(record)
+    for candidate in cfg["images"].values():
+        if isinstance(candidate, dict) and candidate.get("label") == ref:
+            return dict(candidate)
+    return None
+
+
 def set_wallpaper_from_path(
     profile: str,
     image_path: str,
     *,
+    source: str = "user-cli",
     position: Optional[str] = None,
     fit: Optional[str] = None,
     scrim_left: Optional[int] = None,
@@ -319,6 +426,7 @@ def set_wallpaper_from_path(
     scrim_right: Optional[int] = None,
     enabled: Optional[bool] = None,
 ) -> dict[str, Any]:
+    """Interactive-CLI only: import a filesystem image (user-invoked, recorded as such) and assign it."""
     key = validate_profile(profile)
     src = Path(os.path.expanduser(str(image_path).strip())).resolve()
     if not src.is_file():
@@ -331,22 +439,59 @@ def set_wallpaper_from_path(
     if not mime:
         allowed = ", ".join(sorted(ALLOWED_EXT_TO_MIME))
         raise ValueError(f"Unsupported image extension {src.suffix!r}; allowed: {allowed}")
-    size = src.stat().st_size
-    if size > MAX_IMAGE_BYTES:
-        raise ValueError(f"Image exceeds {MAX_IMAGE_BYTES // (1024 * 1024)} MiB limit ({size} bytes)")
     raw = src.read_bytes()
-    return _save_entry(
-        key,
-        raw=raw,
-        mime=mime,
-        label=src.name,
-        position=position,
-        fit=fit,
-        scrim_left=scrim_left,
-        scrim_mid=scrim_mid,
-        scrim_right=scrim_right,
-        enabled=enabled,
-    )
+    if len(raw) > MAX_IMAGE_BYTES:
+        raise ValueError(f"Image exceeds {MAX_IMAGE_BYTES // (1024 * 1024)} MiB limit ({len(raw)} bytes)")
+    with _LOCK:
+        record = _import_bytes_unlocked(raw, mime, src.name, source)
+        return _assign_entry_unlocked(
+            key,
+            record,
+            position=position,
+            fit=fit,
+            scrim_left=scrim_left,
+            scrim_mid=scrim_mid,
+            scrim_right=scrim_right,
+            enabled=enabled,
+        )
+
+
+def set_wallpaper_from_library(
+    profile: str,
+    image_ref: str,
+    *,
+    position: Optional[str] = None,
+    fit: Optional[str] = None,
+    scrim_left: Optional[int] = None,
+    scrim_mid: Optional[int] = None,
+    scrim_right: Optional[int] = None,
+    enabled: Optional[bool] = None,
+) -> dict[str, Any]:
+    """Assign an already-approved library image to a profile (safe for agent tools / REST API)."""
+    key = validate_profile(profile)
+    ref = str(image_ref or "").strip()
+    if not ref:
+        raise ValueError("image is required (an approved image id or exact label from chat_wallpaper_list)")
+    with _LOCK:
+        record = find_library_image(ref)
+        if not record:
+            raise ValueError(
+                f"No approved image matches {ref!r}; import images first via the interactive "
+                "CLI (hermes chat-wallpapers import <path>) or the Settings folder picker"
+            )
+        img_path = get_images_dir() / str(record.get("filename") or "")
+        if not img_path.is_file():
+            raise FileNotFoundError("Stored image file missing; re-import the image")
+        return _assign_entry_unlocked(
+            key,
+            record,
+            position=position,
+            fit=fit,
+            scrim_left=scrim_left,
+            scrim_mid=scrim_mid,
+            scrim_right=scrim_right,
+            enabled=enabled,
+        )
 
 
 def set_wallpaper_from_data_url(
@@ -361,6 +506,7 @@ def set_wallpaper_from_data_url(
     scrim_right: Optional[int] = None,
     enabled: Optional[bool] = None,
 ) -> dict[str, Any]:
+    """Settings folder-picker flow (user-invoked): decode an uploaded image and register it as approved."""
     key = validate_profile(profile)
     m = _DATA_URL_RE.match((data_url or "").strip())
     if not m:
@@ -371,18 +517,18 @@ def set_wallpaper_from_data_url(
     except (binascii.Error, ValueError) as exc:
         raise ValueError("Malformed base64 image payload") from exc
     label = Path(filename).name if filename else f"{'default' if key == '*' else key}{ALLOWED_MIME_TO_EXT[mime]}"
-    return _save_entry(
-        key,
-        raw=raw,
-        mime=mime,
-        label=label,
-        position=position,
-        fit=fit,
-        scrim_left=scrim_left,
-        scrim_mid=scrim_mid,
-        scrim_right=scrim_right,
-        enabled=enabled,
-    )
+    with _LOCK:
+        record = _import_bytes_unlocked(raw, mime, label, "settings")
+        return _assign_entry_unlocked(
+            key,
+            record,
+            position=position,
+            fit=fit,
+            scrim_left=scrim_left,
+            scrim_mid=scrim_mid,
+            scrim_right=scrim_right,
+            enabled=enabled,
+        )
 
 
 def update_options(
@@ -423,12 +569,10 @@ def update_options(
         return {"ok": True, "entry": _public_entry(key, updated), "version": cfg["version"]}
 
 
-def _save_entry(
+def _assign_entry_unlocked(
     key: str,
+    record: dict[str, Any],
     *,
-    raw: bytes,
-    mime: str,
-    label: str,
     position: Optional[str] = None,
     fit: Optional[str] = None,
     scrim_left: Optional[int] = None,
@@ -436,31 +580,31 @@ def _save_entry(
     scrim_right: Optional[int] = None,
     enabled: Optional[bool] = None,
 ) -> dict[str, Any]:
-    with _LOCK:
-        cfg = _read_config_unlocked()
-        prev = cfg["entries"].get(key) if isinstance(cfg["entries"].get(key), dict) else {}
-        stored_name, digest, size_bytes = _save_image_bytes_unlocked(key, raw, mime)
-        now = time.time()
-        entry = {
-            "enabled": bool(enabled) if enabled is not None else bool(prev.get("enabled", True)),
-            "filename": stored_name,
-            "label": label,
-            "mime": mime,
-            "hash": digest,
-            "size_bytes": size_bytes,
-            "position": _normalize_position(position, prev.get("position", DEFAULT_STYLE["position"])),
-            "fit": _normalize_fit(fit, prev.get("fit", DEFAULT_STYLE["fit"])),
-            "scrim_left": _clamp_pct(scrim_left, prev.get("scrim_left", DEFAULT_STYLE["scrim_left"])),
-            "scrim_mid": _clamp_pct(scrim_mid, prev.get("scrim_mid", DEFAULT_STYLE["scrim_mid"])),
-            "scrim_right": _clamp_pct(scrim_right, prev.get("scrim_right", DEFAULT_STYLE["scrim_right"])),
-            "updated_at": now,
-        }
-        cfg["entries"][key] = entry
-        cfg["version"] = int(cfg.get("version") or 1) + 1
-        cfg["updated_at"] = now
-        _write_config_unlocked(cfg)
-        _prune_unused_images_unlocked(cfg["entries"])
-        return {"ok": True, "entry": _public_entry(key, entry), "version": cfg["version"]}
+    cfg = _read_config_unlocked()
+    prev = cfg["entries"].get(key) if isinstance(cfg["entries"].get(key), dict) else {}
+    now = time.time()
+    entry = {
+        "enabled": bool(enabled) if enabled is not None else bool(prev.get("enabled", True)),
+        "filename": record.get("filename"),
+        "label": record.get("label") or record.get("filename"),
+        "mime": record.get("mime") or "",
+        "hash": record.get("hash") or "",
+        "size_bytes": int(record.get("size_bytes") or 0),
+        "image_id": record.get("id") or "",
+        "source": record.get("source") or "",
+        "position": _normalize_position(position, prev.get("position", DEFAULT_STYLE["position"])),
+        "fit": _normalize_fit(fit, prev.get("fit", DEFAULT_STYLE["fit"])),
+        "scrim_left": _clamp_pct(scrim_left, int(prev.get("scrim_left", DEFAULT_STYLE["scrim_left"]))),
+        "scrim_mid": _clamp_pct(scrim_mid, int(prev.get("scrim_mid", DEFAULT_STYLE["scrim_mid"]))),
+        "scrim_right": _clamp_pct(scrim_right, int(prev.get("scrim_right", DEFAULT_STYLE["scrim_right"]))),
+        "updated_at": now,
+    }
+    cfg["entries"][key] = entry
+    cfg["version"] = int(cfg.get("version") or 1) + 1
+    cfg["updated_at"] = now
+    _write_config_unlocked(cfg)
+    _prune_unused_images_unlocked(cfg["entries"], cfg["images"])
+    return {"ok": True, "entry": _public_entry(key, entry), "version": cfg["version"]}
 
 
 def clear_wallpaper(profile: str) -> dict[str, Any]:
@@ -473,5 +617,5 @@ def clear_wallpaper(profile: str) -> dict[str, Any]:
             cfg["version"] = int(cfg.get("version") or 1) + 1
             cfg["updated_at"] = time.time()
             _write_config_unlocked(cfg)
-            _prune_unused_images_unlocked(cfg["entries"])
+            _prune_unused_images_unlocked(cfg["entries"], cfg["images"])
         return {"ok": True, "profile": key, "removed": existed, "version": cfg["version"]}

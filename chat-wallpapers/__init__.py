@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
+from pathlib import Path
 from typing import Any
 
 from . import wallpaper_store as store
@@ -42,7 +44,7 @@ def _make_tools(ctx):
     def chat_wallpaper_set(args: dict | None = None, **_: Any) -> str:
         args = args or {}
         profile = str(args.get("profile") or "").strip() or _active_profile(ctx)
-        image_path = str(args.get("image_path") or "").strip()
+        image = str(args.get("image") or "").strip()
         position = args.get("position")
         fit = args.get("fit")
         scrim_left = args.get("scrim_left")
@@ -50,10 +52,10 @@ def _make_tools(ctx):
         scrim_right = args.get("scrim_right")
         enabled = args.get("enabled")
         try:
-            if image_path:
-                res = store.set_wallpaper_from_path(
+            if image:
+                res = store.set_wallpaper_from_library(
                     profile,
-                    image_path,
+                    image,
                     position=position,
                     fit=fit,
                     scrim_left=scrim_left,
@@ -86,7 +88,7 @@ def _make_tools(ctx):
     return {
         "chat_wallpaper_list": (
             chat_wallpaper_list,
-            "List configured per-profile desktop chat wallpapers and available local profiles.",
+            "List configured per-profile desktop chat wallpapers, the approved image library (image ids/labels usable with chat_wallpaper_set), and available local profiles.",
             {},
             [],
         ),
@@ -103,15 +105,15 @@ def _make_tools(ctx):
         ),
         "chat_wallpaper_set": (
             chat_wallpaper_set,
-            "Set or update the desktop chat background wallpaper for a profile from a local image file, or adjust its alignment/fit/scrim.",
+            "Set or update the desktop chat background wallpaper for a profile from an approved library image, or adjust its alignment/fit/scrim. New images can only be imported by the user (Settings folder picker or the interactive CLI), never by the agent.",
             {
                 "profile": {
                     "type": "string",
                     "description": "Profile name (e.g. 'nazuna', 'default', or '*' for global fallback). Omit for current profile.",
                 },
-                "image_path": {
+                "image": {
                     "type": "string",
-                    "description": "Absolute or ~/ path to an image (.png, .webp, .jpg, .gif, .avif). Omit to update styling on an existing wallpaper.",
+                    "description": "Approved image id (img_…) or exact label from chat_wallpaper_list. Omit to update styling on an existing wallpaper.",
                 },
                 "position": {
                     "type": "string",
@@ -159,10 +161,17 @@ def _make_tools(ctx):
 def _setup_cli(subparser) -> None:
     sub = subparser.add_subparsers(dest="cw_action", required=True)
 
-    sub.add_parser("list", help="List configured chat wallpapers")
+    sub.add_parser("list", help="List configured chat wallpapers and the approved image library")
 
-    p_set = sub.add_parser("set", help="Set a profile's chat wallpaper from an image file")
-    p_set.add_argument("image_path", help="Path to image (.png, .webp, .jpg, .gif, .avif)")
+    p_import = sub.add_parser("import", help="Import an image file into the approved library (user-invoked)")
+    p_import.add_argument("image_path", help="Path to image (.png, .webp, .jpg, .gif, .avif)")
+    p_import.add_argument("--label", default=None, help="Optional display label for the library entry")
+
+    p_set = sub.add_parser(
+        "set",
+        help="Set a profile's chat wallpaper from an approved library image (or a path, when you invoke this yourself)",
+    )
+    p_set.add_argument("image", help="Approved image id/label, or a path to an image file when run interactively")
     p_set.add_argument("--profile", default=None, help="Profile name (defaults to active profile)")
     p_set.add_argument("--position", default=None, choices=list(store.VALID_POSITIONS))
     p_set.add_argument("--fit", default=None, choices=list(store.VALID_FITS))
@@ -179,17 +188,28 @@ def _handle_cli(args) -> int:
     if action == "list":
         print(json.dumps(store.list_state(), indent=2))
         return 0
+    if action == "import":
+        res = store.import_image_from_path(args.image_path, label=args.label, source="user-cli")
+        print(json.dumps(res, indent=2))
+        return 0
     profile = getattr(args, "profile", None) or "default"
     if action == "set":
-        res = store.set_wallpaper_from_path(
-            profile,
-            args.image_path,
-            position=args.position,
-            fit=args.fit,
-            scrim_left=args.scrim_left,
-            scrim_mid=args.scrim_mid,
-            scrim_right=args.scrim_right,
-        )
+        ref = str(args.image).strip()
+        style_kwargs = {
+            "position": args.position,
+            "fit": args.fit,
+            "scrim_left": args.scrim_left,
+            "scrim_mid": args.scrim_mid,
+            "scrim_right": args.scrim_right,
+        }
+        # The CLI is user-invoked: a filesystem path here is the user importing their
+        # own image, so fall back to a user-cli import + assign. Library ids/labels
+        # (and the agent tool / REST API) never touch arbitrary paths.
+        as_path = Path(os.path.expanduser(ref))
+        if not store.find_library_image(ref) and as_path.is_file():
+            res = store.set_wallpaper_from_path(profile, ref, source="user-cli", **style_kwargs)
+        else:
+            res = store.set_wallpaper_from_library(profile, ref, **style_kwargs)
         print(json.dumps(res, indent=2))
         return 0
     if action == "clear":

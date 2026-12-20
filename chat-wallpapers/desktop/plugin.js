@@ -2,9 +2,9 @@
  * Chat Wallpapers — Desktop UI half of the `chat-wallpapers` unified plugin.
  *
  * Plain ESM, loaded uncompiled: uses jsx()/jsxs() from react/jsx-runtime.
- * Paints a per-profile (or '*' fallback) background image behind
- * `[data-chat-surface][data-composer-target="main"]` with a theme-aware
- * `--ui-bg-chrome` gradient scrim, and registers a Settings ▸ Plugins page.
+ * Settings-only: manages per-profile wallpaper assignments and previews them
+ * in a plugin-owned Settings page. Painting the host chat surface waits for a
+ * supported SDK background hook (no host CSS / document-root styling here).
  */
 import {
   Badge,
@@ -29,7 +29,6 @@ import { useEffect, useMemo, useState } from 'react'
 import { Fragment, jsx, jsxs } from 'react/jsx-runtime'
 
 const ID = 'chat-wallpapers'
-const ACTIVE_ATTR = 'data-chat-wallpapers-active'
 const IMAGE_EXT_RE = /\.(png|webp|jpe?g|gif|avif)$/i
 const SAFE_DATA_URL_RE = /^data:image\/(?:png|webp|jpeg|gif|avif);base64,[A-Za-z0-9+/=]+$/i
 
@@ -54,22 +53,6 @@ const SCRIM_PRESETS = [
   { id: 'strong', label: 'Strong (75 / 50 / 20%)', left: 75, mid: 50, right: 20 },
   { id: 'none', label: 'None (0 / 0 / 0%)', left: 0, mid: 0, right: 0 }
 ]
-
-const CSS = `
-html:root[${ACTIVE_ATTR}] [data-chat-surface][data-chat-surface]:not([data-hud-shell] *) {
-  background-image:
-    linear-gradient(
-      to right,
-      color-mix(in srgb, var(--ui-bg-chrome) var(--cw-scrim-left, 55%), transparent) 0%,
-      color-mix(in srgb, var(--ui-bg-chrome) var(--cw-scrim-mid, 35%), transparent) 55%,
-      color-mix(in srgb, var(--ui-bg-chrome) var(--cw-scrim-right, 10%), transparent) 100%
-    ),
-    var(--cw-bg-image) !important;
-  background-size: var(--cw-bg-size, cover) !important;
-  background-position: var(--cw-bg-pos, right center) !important;
-  background-repeat: no-repeat !important;
-}
-`
 
 function sanitizeDataUrl(url) {
   if (typeof url !== 'string') return null
@@ -106,7 +89,7 @@ function profileLabel(p) {
 export default {
   id: ID,
   name: 'Chat Wallpapers',
-  description: 'Per-profile chat background wallpapers with a Settings UI and folder picker.',
+  description: 'Per-profile wallpaper assignments with a Settings UI, approved-image library, and folder picker.',
   defaultEnabled: false,
 
   register(ctx) {
@@ -130,27 +113,8 @@ export default {
       backendAvailable: null,
       backendError: null,
       loading: false,
-      activeProfile: getFocusedProfile(),
-      resolvedKey: null,
-      activeDataUrl: null
+      activeProfile: getFocusedProfile()
     })
-
-    const styleEl = document.createElement('style')
-    styleEl.dataset.hermesPlugin = ID
-    styleEl.textContent = CSS
-    document.head.appendChild(styleEl)
-
-    const rootEl = document.documentElement
-
-    function clearCssVars() {
-      rootEl.removeAttribute(ACTIVE_ATTR)
-      rootEl.style.removeProperty('--cw-bg-image')
-      rootEl.style.removeProperty('--cw-bg-size')
-      rootEl.style.removeProperty('--cw-bg-pos')
-      rootEl.style.removeProperty('--cw-scrim-left')
-      rootEl.style.removeProperty('--cw-scrim-mid')
-      rootEl.style.removeProperty('--cw-scrim-right')
-    }
 
     function readLocalFallback() {
       const stored = ctx.storage.get('localEntries', {})
@@ -173,47 +137,7 @@ export default {
     }
 
     async function callBackend(path, opts = {}) {
-      try {
-        return await ctx.rest(path, opts)
-      } catch (primaryErr) {
-        const api = typeof window !== 'undefined' ? window.hermesDesktop?.api : undefined
-        if (typeof api === 'function') {
-          const suffix = path.startsWith('/') ? path : `/${path}`
-          return await api({
-            connectionId: 'local',
-            profile: 'default',
-            method: opts.method || 'GET',
-            path: `/api/plugins/${ID}${suffix}`,
-            ...(opts.body !== undefined ? { body: opts.body } : {}),
-            timeoutMs: opts.timeoutMs ?? 30000
-          })
-        }
-        throw primaryErr
-      }
-    }
-
-    function mergedEntries() {
-      const state = $snapshot.get()
-      const local = readLocalFallback()
-      const merged = { ...local, ...state.entries }
-      for (const [k, v] of Object.entries(local)) {
-        if (v && typeof v === 'object' && v.pendingSync) {
-          merged[k] = v
-        }
-      }
-      return merged
-    }
-
-    function resolveActiveEntry(profileName) {
-      const entries = mergedEntries()
-      const candidates = [profileName, '*']
-      for (const key of candidates) {
-        const entry = entries[key]
-        if (entry && entry.enabled !== false) {
-          return { key, entry }
-        }
-      }
-      return { key: null, entry: null }
+      return await ctx.rest(path, opts)
     }
 
     async function loadImageForEntry(key, entry) {
@@ -261,54 +185,6 @@ export default {
 
       inflightImages.set(cacheKey, promise)
       return promise
-    }
-
-    let paintGen = 0
-    async function applyWallpaper() {
-      if (disposed) return
-      const gen = ++paintGen
-      const activeProfile = getFocusedProfile()
-      const { key, entry } = resolveActiveEntry(activeProfile)
-
-      if (!key || !entry) {
-        clearCssVars()
-        $snapshot.set({
-          ...$snapshot.get(),
-          activeProfile,
-          resolvedKey: null,
-          activeDataUrl: null
-        })
-        return
-      }
-
-      const dataUrl = await loadImageForEntry(key, entry)
-      if (disposed || gen !== paintGen) return
-
-      if (!dataUrl) {
-        clearCssVars()
-        $snapshot.set({
-          ...$snapshot.get(),
-          activeProfile,
-          resolvedKey: key,
-          activeDataUrl: null
-        })
-        return
-      }
-
-      rootEl.style.setProperty('--cw-bg-image', `url("${dataUrl}")`)
-      rootEl.style.setProperty('--cw-bg-size', entry.fit === 'contain' ? 'contain' : 'cover')
-      rootEl.style.setProperty('--cw-bg-pos', entry.position || 'right center')
-      rootEl.style.setProperty('--cw-scrim-left', `${clampPct(entry.scrim_left, 55)}%`)
-      rootEl.style.setProperty('--cw-scrim-mid', `${clampPct(entry.scrim_mid, 35)}%`)
-      rootEl.style.setProperty('--cw-scrim-right', `${clampPct(entry.scrim_right, 10)}%`)
-      rootEl.setAttribute(ACTIVE_ATTR, 'true')
-
-      $snapshot.set({
-        ...$snapshot.get(),
-        activeProfile,
-        resolvedKey: key,
-        activeDataUrl: dataUrl
-      })
     }
 
     let syncingPending = false
@@ -410,7 +286,6 @@ export default {
             backendError: null,
             loading: false
           })
-          await applyWallpaper()
           if (Object.keys(pendingToSync).length) {
             void syncPendingEntries(pendingToSync)
           }
@@ -433,10 +308,13 @@ export default {
           loading: false
         })
       }
-      await applyWallpaper()
     }
 
-    const unsubProfile = $profileAtom ? $profileAtom.subscribe(() => void applyWallpaper()) : () => {}
+    const unsubProfile = $profileAtom
+      ? $profileAtom.subscribe(() => {
+          $snapshot.set({ ...$snapshot.get(), activeProfile: getFocusedProfile() })
+        })
+      : () => {}
 
     let eventTimer = null
     const unsubEvents = ctx.onEvent('*', ev => {
@@ -758,7 +636,7 @@ export default {
                   jsx('p', {
                     className: 'text-(--ui-text-secondary)',
                     children:
-                      'Assign background images per agent profile (or a global * fallback). Each profile’s art follows the focused chat automatically.'
+                      'Assign background images per agent profile (or a global * fallback). Wallpapers are stored, previewed, and managed here; painting the live chat surface will ship through a supported Hermes background hook.'
                   }),
                   jsxs('div', {
                     className: 'flex flex-wrap items-center gap-2 text-xs text-(--ui-text-tertiary)',
@@ -886,7 +764,7 @@ export default {
               !activeEntry
                 ? jsx(EmptyState, {
                     title: `No wallpaper set for ${profileLabel(selectedProfile)}`,
-                    description: 'Pick an image from a granted folder below, or ask the agent to call chat_wallpaper_set.'
+                    description: 'Pick an image from a granted folder below, or ask the agent to assign one from the approved library (chat_wallpaper_set).'
                   })
                 : jsxs('div', {
                     className: 'space-y-1',
@@ -1205,8 +1083,6 @@ export default {
       }
       unsubProfile()
       unsubEvents()
-      clearCssVars()
-      styleEl.remove()
       imageCache.clear()
     })
   }
